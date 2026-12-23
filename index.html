@@ -1,3 +1,15 @@
+`index_2.html` から「英語 → 日本語 / 日本語 → 英語」の向き選択（`<select id="dir">`）を削除し、常に英語→日本語で出題されるように修正した完全版を作成しました。
+
+### 変更箇所（2か所）
+
+1. **HTML**：`#setup` 内の `<div class="group"><select id="dir">...</select></div>` を削除しました。
+
+
+2. **JavaScript**：`next()` 関数内の `enFirst` 判定を削除し、表を `w.en`・裏を `w.ja` に固定しました。
+
+
+
+```html
 <!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -110,7 +122,6 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
       <div class="row">開始<input type="date" id="from"></div>
       <div class="row">終了<input type="date" id="to"></div>
     </div>
-    <div class="group"><select id="dir"><option value="en">英語 → 日本語</option><option value="ja">日本語 → 英語</option></select></div>
     <p class="note" id="target"></p>
     <button class="primary" id="start">始める</button>
   </div>
@@ -490,9 +501,8 @@ function next() {
     w = words.find(x => x.id === id);
   }
   s.id = w.id;
-  const enFirst = $("dir").value === "en";
-  $("front").textContent = enFirst ? w.en : w.ja;
-  $("back").textContent = enFirst ? w.ja : w.en;
+  $("front").textContent = w.en;
+  $("back").textContent = w.ja;
   $("back").hidden = true; $("judge").hidden = true; $("hint").hidden = false; $("card").hidden = false;
   $("progress").textContent = s.mode === "endless" ? `${s.done + 1}枚目` : `${s.round}周目・残り${s.queue.length + s.missed.length + 1}語 / ${s.total}語`;
 }
@@ -544,3 +554,5 @@ col.orderBy("createdAt", "desc").onSnapshot(s => {
 </script>
 </body>
 </html>
+
+```
