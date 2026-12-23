@@ -1,14 +1,3 @@
-`index_2.html` から「英語 → 日本語 / 日本語 → 英語」の向き選択（`<select id="dir">`）を削除し、常に英語→日本語で出題されるように修正した完全版を作成しました。
-
-### 変更箇所（2か所）
-
-1. **HTML**：`#setup` 内の `<div class="group"><select id="dir">...</select></div>` を削除しました。
-
-
-2. **JavaScript**：`next()` 関数内の `enFirst` 判定を削除し、表を `w.en`・裏を `w.ja` に固定しました。
-
-
-
 ```html
 <!DOCTYPE html>
 <html lang="ja">
