@@ -32,6 +32,14 @@ h1{font-size:30px;margin-bottom:20px}
 .group{border:1px solid var(--line);border-radius:18px;margin-bottom:16px;overflow:hidden}
 .group>*+*{border-top:1px solid var(--line)}
 input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padding:14px 20px;min-height:48px}
+.en-wrap{display:flex;align-items:center}
+.en-wrap input{flex:1;min-width:0}
+.lookup-btn{border:0;border-left:1px solid var(--line);border-radius:0;min-height:48px;padding:0 16px;white-space:nowrap}
+.candidates{padding:10px 14px;background:#fafafa;display:flex;flex-direction:column;gap:6px}
+.candidates-head{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--sub)}
+.candidates-list{display:flex;flex-wrap:wrap;gap:8px}
+.cand{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:14px;cursor:pointer;user-select:none}
+.cand input{width:auto;min-height:0;padding:0;margin:0;accent-color:var(--dark)}
 .note{color:var(--sub);font-size:14px;margin:8px 4px 16px}
 #msg:not(:empty){background:var(--mint);color:var(--green);font-weight:600;border-radius:12px;padding:14px 18px}
 .row{display:flex;gap:8px;align-items:center;padding:10px 12px 10px 20px}
@@ -66,8 +74,18 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 <section data-tab="add" hidden>
   <h1>単語を追加</h1>
   <div class="group">
-    <input id="en" placeholder="英単語" autocapitalize="off" autocomplete="off" lang="en" enterkeyhint="next">
-    <input id="ja" placeholder="日本語訳" autocomplete="off" enterkeyhint="done">
+    <div class="en-wrap">
+      <input id="en" placeholder="英単語（入力で自動検索）" autocapitalize="off" autocomplete="off" lang="en" enterkeyhint="search">
+      <button type="button" class="lookup-btn" id="lookupBtn">意味検索</button>
+    </div>
+    <div class="candidates" id="candidatesBox" hidden>
+      <div class="candidates-head">
+        <span id="lookupStatus">候補を選択</span>
+        <button type="button" id="clearChecks" style="min-height:28px;padding:0 10px;font-size:12px;border-radius:8px">選択解除</button>
+      </div>
+      <div class="candidates-list" id="candidatesList"></div>
+    </div>
+    <input id="ja" placeholder="日本語訳（チェックで自動入力・手修正可）" autocomplete="off" enterkeyhint="done">
   </div>
   <button class="primary" id="save">保存</button>
   <p class="note" id="msg" aria-live="polite">Enterキーだけで続けて登録できます。</p>
@@ -119,14 +137,12 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
-// ▼ Firebaseコンソールの「ウェブアプリ」の設定に置き換えてください
 const firebaseConfig = {
   apiKey: "AIzaSyBoBBpyys6xd38CbGG4KxnazUSGdYYR6XU",
   authDomain: "wordsrecite.firebaseapp.com",
   projectId: "wordsrecite",
   appId: "1:925744200957:web:acd584b86d482593429294",
 };
-// ▲
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 const $ = id => document.getElementById(id);
@@ -143,7 +159,6 @@ db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
 let words = [], session = null, mode = "endless";
 
-// ログインの代わりに、推測できないランダムな鍵をURLの#以降に持たせる
 const valid = k => /^[a-z0-9]{32}$/.test(k || "");
 let key = location.hash.slice(1);
 if (!valid(key)) {
@@ -163,7 +178,162 @@ $("share").onclick = () =>
 all("[data-go]").forEach(b => b.onclick = () => {
   all("[data-go]").forEach(x => x.setAttribute("aria-current", x === b));
   all("[data-tab]").forEach(s => s.hidden = s.dataset.tab !== b.dataset.go);
+  if (b.dataset.go === "add") $("en").focus();
 });
+
+// ===== 爆速・意味検索（キャッシュ＋並列取得＋チェックボックス選択） =====
+const CACHE_KEY = "tangocho-ja-cache-v1";
+const memCache = new Map();
+let diskCache = {};
+try { diskCache = JSON.parse(localStorage.getItem(CACHE_KEY) || "{}"); } catch (e) {}
+
+let lookupTimer = null;
+let lookupSeq = 0;
+
+function saveDiskCache() {
+  try {
+    const entries = Object.entries(diskCache).slice(-400);
+    diskCache = Object.fromEntries(entries);
+    localStorage.setItem(CACHE_KEY, JSON.stringify(diskCache));
+  } catch (e) {}
+}
+
+function splitMeanings(raw) {
+  if (!raw) return [];
+  return [...new Set(
+    raw
+      .replace(/[（）()]/g, " ")
+      .split(/[、,・/;；\n]+/)
+      .map(s => s.trim())
+      .filter(s => s && s.length <= 24 && !/^[a-z0-9\s\-']+$/i.test(s))
+  )];
+}
+
+async function fetchGoogleJa(q, signal) {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ja&dt=t&dt=bd&q=${encodeURIComponent(q)}`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("google");
+  const data = await res.json();
+  const out = [];
+  if (Array.isArray(data?.[0])) {
+    const main = data[0].map(x => x?.[0] || "").join("");
+    out.push(...splitMeanings(main));
+  }
+  if (Array.isArray(data?.[1])) {
+    for (const grp of data[1]) {
+      if (Array.isArray(grp?.[1])) out.push(...grp[1].slice(0, 4));
+    }
+  }
+  return [...new Set(out)];
+}
+
+async function fetchMyMemoryJa(q, signal) {
+  const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=en|ja`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("mymemory");
+  const data = await res.json();
+  const out = splitMeanings(data?.responseData?.translatedText || "");
+  if (Array.isArray(data?.matches)) {
+    for (const m of data.matches.slice(0, 5)) {
+      if (/ja/i.test(m?.target || "")) out.push(...splitMeanings(m.translation || ""));
+    }
+  }
+  return [...new Set(out)];
+}
+
+function syncJaFromChecks() {
+  const checked = [...$("candidatesList").querySelectorAll("input:checked")].map(i => i.value);
+  $("ja").value = checked.join("、");
+}
+
+function renderCandidates(list, statusText, autoSelectFirst = true) {
+  const box = $("candidatesBox");
+  const wrap = $("candidatesList");
+  wrap.replaceChildren();
+  if (!list.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("lookupStatus").textContent = statusText;
+  list.slice(0, 8).forEach((wordJa, idx) => {
+    const label = document.createElement("label");
+    label.className = "cand";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = wordJa;
+    cb.checked = autoSelectFirst && idx === 0;
+    cb.onchange = syncJaFromChecks;
+    label.append(cb, document.createTextNode(wordJa));
+    wrap.append(label);
+  });
+  if (autoSelectFirst && !$("ja").value.trim()) syncJaFromChecks();
+}
+
+async function lookupWord(rawEn, { force = false } = {}) {
+  const q = rawEn.trim().toLowerCase();
+  if (!q || !/^[a-z][a-z\s\-'.]{0,40}$/i.test(q)) {
+    $("candidatesBox").hidden = true;
+    return;
+  }
+  if (!force && memCache.has(q)) {
+    renderCandidates(memCache.get(q), "瞬時表示（メモリ）", !$("ja").value.trim());
+    return;
+  }
+  if (!force && Array.isArray(diskCache[q]) && diskCache[q].length) {
+    memCache.set(q, diskCache[q]);
+    renderCandidates(diskCache[q], "瞬時表示（キャッシュ）", !$("ja").value.trim());
+    return;
+  }
+
+  const seq = ++lookupSeq;
+  const ac = new AbortController();
+  const timeout = setTimeout(() => ac.abort(), 2500);
+  $("candidatesBox").hidden = false;
+  $("lookupStatus").textContent = "検索中...";
+  $("candidatesList").replaceChildren();
+
+  const merged = new Set();
+  const tasks = [
+    fetchGoogleJa(q, ac.signal),
+    fetchMyMemoryJa(q, ac.signal),
+  ].map(p => p.then(items => {
+    if (seq !== lookupSeq) return;
+    items.forEach(x => merged.add(x));
+    const arr = [...merged];
+    if (arr.length) renderCandidates(arr, "候補をチェック", !$("ja").value.trim());
+  }).catch(() => {}));
+
+  await Promise.allSettled(tasks);
+  clearTimeout(timeout);
+  if (seq !== lookupSeq) return;
+
+  const finalList = [...merged];
+  if (finalList.length) {
+    memCache.set(q, finalList);
+    diskCache[q] = finalList;
+    saveDiskCache();
+    renderCandidates(finalList, `${finalList.length}件の候補`, !$("ja").value.trim());
+  } else {
+    $("lookupStatus").textContent = "候補なし（手入力でOK）";
+  }
+}
+
+$("en").addEventListener("input", () => {
+  clearTimeout(lookupTimer);
+  const v = $("en").value.trim();
+  if (!v) { $("candidatesBox").hidden = true; return; }
+  lookupTimer = setTimeout(() => lookupWord(v), 250);
+});
+$("lookupBtn").onclick = () => {
+  clearTimeout(lookupTimer);
+  lookupWord($("en").value, { force: true });
+};
+$("clearChecks").onclick = () => {
+  $("candidatesList").querySelectorAll("input").forEach(cb => cb.checked = false);
+  $("ja").value = "";
+  $("ja").focus();
+};
 
 // 保存(オフラインでも止まらないよう、書き込みの完了は待たない)
 const fail = e => $("msg").textContent = "保存できませんでした: " + e.code;
@@ -171,28 +341,40 @@ const pending = new Map();
 function addWord(en, ja) {
   en = en.trim(); ja = ja.trim();
   if (!en || !ja) return false;
-  const key = en.toLowerCase();
-  const old = words.find(w => w.en.toLowerCase() === key);
-  const id = old ? old.id : pending.get(key);
+  const k = en.toLowerCase();
+  const old = words.find(w => w.en.toLowerCase() === k);
+  const id = old ? old.id : pending.get(k);
   if (id) col.doc(id).set({ en, ja }, { merge: true }).catch(fail);
   else {
     const ref = col.doc();
-    pending.set(key, ref.id);
+    pending.set(k, ref.id);
     ref.set({ en, ja, createdAt: Date.now(), ok: 0, ng: 0, last: null }).catch(fail);
   }
   return true;
 }
 function saveOne() {
+  clearTimeout(lookupTimer);
+  lookupSeq++;
   const en = $("en").value.trim();
   const dup = words.some(w => w.en.toLowerCase() === en.toLowerCase());
   if (!addWord(en, $("ja").value)) { $("msg").textContent = "英単語と日本語訳の両方を入力してください。"; return; }
   $("msg").textContent = dup ? `「${en}」の訳を更新しました。` : `「${en}」を保存しました。`;
   $("en").value = $("ja").value = "";
+  $("candidatesBox").hidden = true;
+  $("candidatesList").replaceChildren();
   $("en").focus();
 }
 $("save").onclick = saveOne;
-$("en").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $("ja").focus(); } };
+$("en").onkeydown = e => {
+  if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    clearTimeout(lookupTimer);
+    lookupWord($("en").value);
+    $("ja").focus();
+  }
+};
 $("ja").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) saveOne(); };
+
 // 一覧と検索
 const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text || ""; return e; };
 const day = t => new Date(t).toLocaleDateString("sv");
@@ -241,7 +423,6 @@ all("#mode button").forEach(b => b.onclick = () => {
 });
 $("from").onchange = $("to").onchange = renderTarget;
 
-// 出し続けるモードの順番: 未出題 → 出題済み(それぞれシャッフル)
 function endlessQueue() {
   const fresh = words.filter(w => !w.ok && !w.ng).map(w => w.id);
   const seen = words.filter(w => w.ok || w.ng).map(w => w.id);
@@ -268,7 +449,7 @@ function next() {
       if (s.queue.length > 1 && s.queue[0] === prev) s.queue.push(s.queue.shift());
     }
     const id = s.queue.shift();
-    w = words.find(x => x.id === id); // 削除された単語は飛ばす
+    w = words.find(x => x.id === id);
   }
   s.id = w.id;
   const enFirst = $("dir").value === "en";
