@@ -35,8 +35,8 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 .en-wrap{display:flex;align-items:center}
 .en-wrap input{flex:1;min-width:0}
 .lookup-btn{border:0;border-left:1px solid var(--line);border-radius:0;min-height:48px;padding:0 16px;white-space:nowrap}
-.candidates{padding:10px 14px;background:#fafafa;display:flex;flex-direction:column;gap:6px}
-.candidates-head{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--sub)}
+.candidates{padding:10px 14px;background:#fafafa;display:flex;flex-direction:column;gap:8px}
+.candidates-head{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--sub);gap:8px}
 .candidates-list{display:flex;flex-wrap:wrap;gap:8px}
 .cand{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:14px;cursor:pointer;user-select:none}
 .cand input{width:auto;min-height:0;padding:0;margin:0;accent-color:var(--dark)}
@@ -137,12 +137,14 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
+// ▼ Firebaseコンソールの「ウェブアプリ」の設定に置き換えてください
 const firebaseConfig = {
   apiKey: "AIzaSyBoBBpyys6xd38CbGG4KxnazUSGdYYR6XU",
   authDomain: "wordsrecite.firebaseapp.com",
   projectId: "wordsrecite",
   appId: "1:925744200957:web:acd584b86d482593429294",
 };
+// ▲
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 const $ = id => document.getElementById(id);
@@ -159,6 +161,7 @@ db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
 let words = [], session = null, mode = "endless";
 
+// ログインの代わりに、推測できないランダムな鍵をURLの#以降に持たせる
 const valid = k => /^[a-z0-9]{32}$/.test(k || "");
 let key = location.hash.slice(1);
 if (!valid(key)) {
@@ -178,34 +181,58 @@ $("share").onclick = () =>
 all("[data-go]").forEach(b => b.onclick = () => {
   all("[data-go]").forEach(x => x.setAttribute("aria-current", x === b));
   all("[data-tab]").forEach(s => s.hidden = s.dataset.tab !== b.dataset.go);
-  if (b.dataset.go === "add") $("en").focus();
+  if (b.dataset.go === "add") {
+    loadLocalDict();
+    $("en").focus();
+  }
 });
 
-// ===== 爆速・意味検索（キャッシュ＋並列取得＋チェックボックス選択） =====
-const CACHE_KEY = "tangocho-ja-cache-v1";
+// ===== 高速・高精度 意味検索（ローカル dict.json 最優先 + ノイズ除去 + キャッシュ） =====
+const CACHE_KEY = "tangocho-ja-cache-v2";
 const memCache = new Map();
 let diskCache = {};
 try { diskCache = JSON.parse(localStorage.getItem(CACHE_KEY) || "{}"); } catch (e) {}
 
+let localDict = null;
+let localDictLoading = null;
 let lookupTimer = null;
 let lookupSeq = 0;
 
+function loadLocalDict() {
+  if (localDict) return Promise.resolve(localDict);
+  if (localDictLoading) return localDictLoading;
+  localDictLoading = fetch("./dict.json")
+    .then(r => (r.ok ? r.json() : {}))
+    .then(d => (localDict = d || {}))
+    .catch(() => (localDict = {}));
+  return localDictLoading;
+}
+
 function saveDiskCache() {
   try {
-    const entries = Object.entries(diskCache).slice(-400);
+    const entries = Object.entries(diskCache).slice(-500);
     diskCache = Object.fromEntries(entries);
     localStorage.setItem(CACHE_KEY, JSON.stringify(diskCache));
   } catch (e) {}
+}
+
+function isGoodJaCandidate(s) {
+  if (!s) return false;
+  if (s.length < 1 || s.length > 20) return false;
+  if (!/[ぁ-んァ-ヶ一-龠々]/.test(s)) return false;
+  if (/^(する|した|して|ある|いる|なる|こと|もの|の|に|を|は|が|で|と|や|から|まで)$/.test(s)) return false;
+  if (/[。！？!?]/.test(s)) return false;
+  return true;
 }
 
 function splitMeanings(raw) {
   if (!raw) return [];
   return [...new Set(
     raw
-      .replace(/[（）()]/g, " ")
+      .replace(/[（）()『』「」\[\]]/g, " ")
       .split(/[、,・/;；\n]+/)
       .map(s => s.trim())
-      .filter(s => s && s.length <= 24 && !/^[a-z0-9\s\-']+$/i.test(s))
+      .filter(isGoodJaCandidate)
   )];
 }
 
@@ -215,16 +242,20 @@ async function fetchGoogleJa(q, signal) {
   if (!res.ok) throw new Error("google");
   const data = await res.json();
   const out = [];
-  if (Array.isArray(data?.[0])) {
-    const main = data[0].map(x => x?.[0] || "").join("");
-    out.push(...splitMeanings(main));
-  }
+  // 辞書的な品詞別訳(dt=bd)を最優先
   if (Array.isArray(data?.[1])) {
     for (const grp of data[1]) {
-      if (Array.isArray(grp?.[1])) out.push(...grp[1].slice(0, 4));
+      if (Array.isArray(grp?.[1])) {
+        out.push(...grp[1].map(s => String(s || "").trim()).filter(isGoodJaCandidate).slice(0, 4));
+      }
     }
   }
-  return [...new Set(out)];
+  // 辞書候補が取れなかった時だけ通常翻訳(dt=t)を使う
+  if (!out.length && Array.isArray(data?.[0])) {
+    const main = data[0].map(x => x?.[0] || "").join("");
+    out.push(...splitMeanings(main).slice(0, 2));
+  }
+  return [...new Set(out)].slice(0, 6);
 }
 
 async function fetchMyMemoryJa(q, signal) {
@@ -232,13 +263,9 @@ async function fetchMyMemoryJa(q, signal) {
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error("mymemory");
   const data = await res.json();
-  const out = splitMeanings(data?.responseData?.translatedText || "");
-  if (Array.isArray(data?.matches)) {
-    for (const m of data.matches.slice(0, 5)) {
-      if (/ja/i.test(m?.target || "")) out.push(...splitMeanings(m.translation || ""));
-    }
-  }
-  return [...new Set(out)];
+  const txt = data?.responseData?.translatedText || "";
+  if (!txt || txt.toLowerCase() === q.toLowerCase() || /MYMEMORY WARNING/i.test(txt)) return [];
+  return splitMeanings(txt).slice(0, 3);
 }
 
 function syncJaFromChecks() {
@@ -246,7 +273,7 @@ function syncJaFromChecks() {
   $("ja").value = checked.join("、");
 }
 
-function renderCandidates(list, statusText, autoSelectFirst = true) {
+function renderCandidates(list, statusText) {
   const box = $("candidatesBox");
   const wrap = $("candidatesList");
   wrap.replaceChildren();
@@ -256,18 +283,17 @@ function renderCandidates(list, statusText, autoSelectFirst = true) {
   }
   box.hidden = false;
   $("lookupStatus").textContent = statusText;
-  list.slice(0, 8).forEach((wordJa, idx) => {
+  list.slice(0, 8).forEach(wordJa => {
     const label = document.createElement("label");
     label.className = "cand";
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.value = wordJa;
-    cb.checked = autoSelectFirst && idx === 0;
+    cb.checked = false; // 誤訳が勝手に入らないよう、覚えたい意味だけ手動チェック
     cb.onchange = syncJaFromChecks;
     label.append(cb, document.createTextNode(wordJa));
     wrap.append(label);
   });
-  if (autoSelectFirst && !$("ja").value.trim()) syncJaFromChecks();
 }
 
 async function lookupWord(rawEn, { force = false } = {}) {
@@ -276,44 +302,56 @@ async function lookupWord(rawEn, { force = false } = {}) {
     $("candidatesBox").hidden = true;
     return;
   }
+
+  // 1. ローカル辞書(dict.json)を最優先（0ms・高精度）
+  if (!localDict) await loadLocalDict();
+  if (localDict && Array.isArray(localDict[q]) && localDict[q].length) {
+    const list = localDict[q].filter(isGoodJaCandidate).slice(0, 8);
+    if (list.length) {
+      memCache.set(q, list);
+      renderCandidates(list, "辞書から表示（覚えておきたい意味をチェック）");
+      return;
+    }
+  }
+
+  // 2. メモリ / localStorage キャッシュ
   if (!force && memCache.has(q)) {
-    renderCandidates(memCache.get(q), "瞬時表示（メモリ）", !$("ja").value.trim());
+    renderCandidates(memCache.get(q), "候補をチェック（キャッシュ）");
     return;
   }
   if (!force && Array.isArray(diskCache[q]) && diskCache[q].length) {
     memCache.set(q, diskCache[q]);
-    renderCandidates(diskCache[q], "瞬時表示（キャッシュ）", !$("ja").value.trim());
+    renderCandidates(diskCache[q], "候補をチェック（キャッシュ）");
     return;
   }
 
+  // 3. 外部API（混ぜずに優先順位どおり取得）
   const seq = ++lookupSeq;
   const ac = new AbortController();
-  const timeout = setTimeout(() => ac.abort(), 2500);
+  const timeout = setTimeout(() => ac.abort(), 3000);
   $("candidatesBox").hidden = false;
   $("lookupStatus").textContent = "検索中...";
   $("candidatesList").replaceChildren();
 
-  const merged = new Set();
-  const tasks = [
-    fetchGoogleJa(q, ac.signal),
-    fetchMyMemoryJa(q, ac.signal),
-  ].map(p => p.then(items => {
-    if (seq !== lookupSeq) return;
-    items.forEach(x => merged.add(x));
-    const arr = [...merged];
-    if (arr.length) renderCandidates(arr, "候補をチェック", !$("ja").value.trim());
-  }).catch(() => {}));
+  let finalList = [];
+  try {
+    finalList = await fetchGoogleJa(q, ac.signal);
+  } catch (e) {}
 
-  await Promise.allSettled(tasks);
+  if (!finalList.length && seq === lookupSeq) {
+    try {
+      finalList = await fetchMyMemoryJa(q, ac.signal);
+    } catch (e) {}
+  }
+
   clearTimeout(timeout);
   if (seq !== lookupSeq) return;
 
-  const finalList = [...merged];
   if (finalList.length) {
     memCache.set(q, finalList);
     diskCache[q] = finalList;
     saveDiskCache();
-    renderCandidates(finalList, `${finalList.length}件の候補`, !$("ja").value.trim());
+    renderCandidates(finalList, `${finalList.length}件の候補（覚えたい意味をチェック）`);
   } else {
     $("lookupStatus").textContent = "候補なし（手入力でOK）";
   }
