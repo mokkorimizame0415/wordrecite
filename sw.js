@@ -1,4 +1,4 @@
-const CACHE = "tangocho-v2";
+const CACHE = "tangocho-v3";
 const SDK = ["app", "firestore"].map(n => `https://www.gstatic.com/firebasejs/10.12.2/firebase-${n}-compat.js`);
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png", ...SDK];
 self.addEventListener("install", e => {
