@@ -68,6 +68,11 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 .two button{flex:1;min-height:60px}
 .book-range-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 @media(max-width:520px){.book-range-grid{grid-template-columns:1fr}}
+#mode{flex-direction:column;align-items:stretch}
+header #mode.seg{width:100%}
+#mode button{display:flex;align-items:center;gap:10px;text-align:left}
+#mode button::before{content:"";width:18px;height:18px;border:1.5px solid var(--sub);border-radius:5px;flex:none;font-size:13px;line-height:18px;text-align:center}
+#mode button[aria-pressed=true]::before{content:"✓";background:var(--dark);border-color:var(--dark);color:#fff}
 </style>
 </head>
 <body>
@@ -137,7 +142,6 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
       <button data-v="range" aria-pressed="false">期間を周回</button>
       <button data-v="bookRange" aria-pressed="false">単語帳範囲</button>
       <button data-v="bookFilter" aria-pressed="false">単語帳絞込</button>
-      <button data-v="bookWeak" aria-pressed="false">単語帳苦手</button>
     </div>
 
     <div class="group" id="range" hidden>
@@ -155,7 +159,8 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
           <input type="number" id="rangeEnd" min="1" placeholder="終了番号" style="border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-height:40px">
         </div>
       </div>
-      <div class="row">成績で絞る<select id="rangeStatus"><option value="all">すべて</option><option value="new">未出題だけ</option><option value="wrong">間違えたことがある</option><option value="weak">苦手だけ</option></select></div>
+      <div class="refs-box-title">成績で絞る（チェックなしはすべて）</div>
+      <div class="candidates-list" id="rangeStatus" style="margin-bottom:10px"><label class="cand"><input type="checkbox" value="new">未出題</label><label class="cand"><input type="checkbox" value="wrong">間違えたことがある</label><label class="cand"><input type="checkbox" value="weak">苦手</label></div>
       <div class="seg" id="bookRangeOrder">
         <button type="button" data-v="round" aria-pressed="true">周回</button>
         <button type="button" data-v="random" aria-pressed="false">ランダム</button>
@@ -167,22 +172,15 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
       <div class="candidates-list" id="includeBooks" style="margin-bottom:10px"></div>
       <div class="refs-box-title">除外する単語帳（チェックした本に載っていない単語のみ）</div>
       <div class="candidates-list" id="excludeBooks" style="margin-bottom:10px"></div>
-      <div class="row">成績で絞る<select id="filterStatus"><option value="all">すべて</option><option value="new">未出題だけ</option><option value="wrong">間違えたことがある</option><option value="weak">苦手だけ</option></select></div>
+      <div class="refs-box-title">成績で絞る（チェックなしはすべて）</div>
+      <div class="candidates-list" id="filterStatus" style="margin-bottom:10px"><label class="cand"><input type="checkbox" value="new">未出題</label><label class="cand"><input type="checkbox" value="wrong">間違えたことがある</label><label class="cand"><input type="checkbox" value="weak">苦手</label></div>
       <div class="seg" id="bookFilterOrder">
         <button type="button" data-v="round" aria-pressed="true">周回</button>
         <button type="button" data-v="random" aria-pressed="false">ランダム</button>
       </div>
     </div>
 
-    <div class="refs-box group" id="bookWeakBox" hidden style="border-radius:18px;margin-bottom:16px">
-      <div class="refs-box-title">単語帳モードの苦手（登録単語の苦手とは別管理）</div>
-      <div class="row">単語帳<select id="weakBook"><option value="">すべての単語帳</option></select></div>
-      <div class="row">基準<select id="weakLevel"><option value="weak">苦手（直近×か正答率60%未満）</option><option value="wrong">一度でも間違えた</option></select></div>
-      <div class="seg" id="bookWeakOrder">
-        <button type="button" data-v="round" aria-pressed="true">周回</button>
-        <button type="button" data-v="random" aria-pressed="false">ランダム</button>
-      </div>
-    </div>
+    <div class="group" id="weakRateBox" hidden><div class="row">苦手の基準：正答率<input type="number" id="weakRate" min="1" max="100" inputmode="numeric" style="width:80px;flex:none">%未満</div></div>
 
     <p class="note" id="target"></p>
     <button class="primary" id="start">始める</button>
@@ -208,9 +206,6 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
   <p class="note" id="shareMsg" aria-live="polite">このリンクを知っている人は単語を読み書きできます。</p>
   <div class="group"><input id="link" placeholder="コピーしたリンクを貼り付け" autocapitalize="off" autocomplete="off"></div>
   <button class="primary" id="join">この端末を同期する</button>
-  <h2>LEAPの成績を引き継ぐ</h2>
-  <div class="group"><input type="file" id="statsFile" accept=".csv,text/csv"></div>
-  <p class="note" id="statsMsg" aria-live="polite">成績CSVを選ぶと、単語帳モードのLEAPに出題回数と正解数を反映します。同じファイルを何度読み込んでも二重に加算されません。</p>
 </section>
 </div>
 </div>
@@ -260,13 +255,15 @@ function loadCounter() {
     return { total: 0, todayDate: day(Date.now()), today: 0 };
   }
 }
+let csvTotal = 0; // 引き継いだ出題回数（Firebaseから読み込む）
+try { csvTotal = Number(localStorage.getItem("tangocho-csv-total")) || 0; } catch (e) {}
 let cardCounter = loadCounter();
 function renderCardCounter() {
   const todayStr = day(Date.now());
   if (cardCounter.todayDate !== todayStr) {
     cardCounter = { total: cardCounter.total, todayDate: todayStr, today: 0 };
   }
-  $("cardCounter").textContent = `今日 ${cardCounter.today}回 / 累計 ${cardCounter.total}回`;
+  $("cardCounter").textContent = `今日 ${cardCounter.today}回 / 累計 ${cardCounter.total + csvTotal}回`;
 }
 function bumpCardCounter() {
   const todayStr = day(Date.now());
@@ -285,6 +282,8 @@ const BOOK_WEAK_KEY = "tangocho-book-weak-v1";
 let bookWeakMap = {};
 try { bookWeakMap = JSON.parse(localStorage.getItem(BOOK_WEAK_KEY) || "{}"); } catch (e) {}
 let bookWeakCol = null;
+let weakRate = 60;
+try { weakRate = Number(localStorage.getItem("tangocho-weak-rate")) || 60; } catch (e) {}
 function saveBookWeak() {
   try { localStorage.setItem(BOOK_WEAK_KEY, JSON.stringify(bookWeakMap)); } catch (e) {}
 }
@@ -317,7 +316,7 @@ function recordBookJudge(wordKey, knew) {
 function isBookWeak(wordKey) {
   const st = bookWeakMap[wordKey];
   if (!st) return false;
-  return st.ng > 0 && (st.last === false || st.ok / (st.ok + st.ng) < 0.6);
+  return st.ng > 0 && st.ok / (st.ok + st.ng) * 100 < weakRate;
 }
 
 // ログインの代わりに、推測できないランダムな鍵をURLの#以降に持たせる
@@ -660,6 +659,10 @@ async function updateAddRefs(en) {
 
 // 単語帳セレクト＆チェックボックス初期化
 const bookSeen = k => { const st = bookWeakMap[k]; return !!st && st.ok + st.ng > 0; };
+function matchAny(k, id) {
+  const picked = checkedBooks(id);
+  return !picked.length || picked.some(f => matchStatus(k, f));
+}
 function matchStatus(k, f) {
   if (f === "new") return !bookSeen(k);
   if (f === "wrong") return (bookWeakMap[k]?.ng || 0) > 0;
@@ -671,50 +674,6 @@ function uniqueWords(list) {
   const seen = new Set();
   return list.filter(x => !seen.has(x.en) && seen.add(x.en));
 }
-
-async function importStats(text) {
-  await loadBookIndex();
-  const rows = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(Boolean).map(parseCsvRow);
-  const head = rows.shift() || [];
-  const col_ = name => head.findIndex(h => h.trim() === name);
-  const [iNo, iEn, iN, iOk, iNg] = ["No", "単語", "出題回数", "正解数", "不正解の記録回数"].map(col_);
-  if ([iNo, iEn, iN, iOk, iNg].includes(-1)) throw new Error("CSVの見出しが違います");
-  const leap = bookEntriesFlat.filter(x => x.book === "LEAP");
-  if (!leap.length) throw new Error("LEAPの単語帳データを取得できませんでした");
-  const byWord = new Map(leap.map(x => [x.en, x]));
-  const byBoth = new Map(leap.map(x => [`${x.num}:${x.en}`, x]));
-  const updates = [];
-  let missing = 0;
-  for (const r of rows) {
-    const n = Number(r[iN]) || 0, ok = Number(r[iOk]) || 0;
-    const ng = Math.max(n - ok, Number(r[iNg]) || 0);
-    if (!ok && !ng) continue;
-    const en = normEn(r[iEn]);
-    const item = byBoth.get(`${Number(r[iNo])}:${en}`) || byWord.get(en);
-    if (!item) { missing++; continue; }
-    const cur = bookWeakMap[item.key] || { ok: 0, ng: 0, last: null };
-    updates.push([item.key, { ok: Math.max(cur.ok, ok), ng: Math.max(cur.ng, ng), last: cur.last }]);
-  }
-  updates.forEach(([k, v]) => bookWeakMap[k] = v);
-  saveBookWeak();
-  for (let i = 0; i < updates.length; i += 400) {
-    const batch = db.batch();
-    for (const [k, v] of updates.slice(i, i + 400))
-      batch.set(bookWeakCol.doc(docIdForBookWeak(k)), { key: k, ...v }, { merge: true });
-    const done = batch.commit();
-    done.catch(() => $("statsMsg").textContent = "この端末には反映しましたが、同期に失敗しました。");
-  }
-  renderTarget();
-  return `${updates.length}語の成績を読み込みました。` + (missing ? `単語帳に見つからなかった語: ${missing}語` : "");
-}
-$("statsFile").onchange = async e => {
-  const file = e.target.files[0];
-  if (!file) return;
-  $("statsMsg").textContent = "読み込み中...";
-  try { $("statsMsg").textContent = await importStats(await file.text()); }
-  catch (err) { $("statsMsg").textContent = "読み込めませんでした: " + err.message; }
-  e.target.value = "";
-};
 
 function initBookFilterUI() {
   $("rangeBook").replaceChildren(...BOOK_SHEETS.map(name => {
@@ -736,7 +695,7 @@ function initBookFilterUI() {
       return label;
     }));
   };
-  $("weakBook").append(...BOOK_SHEETS.map(name => new Option(name, name)));
+  $("rangeBook").append(new Option("すべての単語帳", ""));
   makeChecks("includeBooks");
   makeChecks("excludeBooks");
 }
@@ -879,7 +838,7 @@ $("en").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode 
 $("ja").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) saveOne(); };
 
 const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text || ""; return e; };
-const isWeak = w => w.ng > 0 && (w.last === false || w.ok / (w.ok + w.ng) < 0.6);
+const isWeak = w => w.ng > 0 && w.ok / (w.ok + w.ng) * 100 < weakRate;
 function getRefsForWord(w) { const live = findBookRefs(w.en); return live.length ? live : (Array.isArray(w.refs) ? w.refs : []); }
 function getDisplayJa(w) { const pref = getPreferredBookEntry(w.en); return (pref && pref.meaning && pref.meaning.trim()) ? pref.meaning.trim() : w.ja; }
 function renderList() {
@@ -928,8 +887,8 @@ function targets() {
     const book = $("rangeBook").value;
     const s = Number($("rangeStart").value) || 1;
     const e = Number($("rangeEnd").value) || 999999;
-    return bookEntriesFlat.filter(item => item.book === book && item.num >= s && item.num <= e && matchStatus(item.key, $("rangeStatus").value))
-      .sort((a, b) => a.num - b.num);
+    return uniqueWords(bookEntriesFlat.filter(item => (!book || item.book === book) && item.num >= s && item.num <= e && matchAny(item.key, "rangeStatus"))
+      .sort((a, b) => a.num - b.num));
   }
   if (mode === "bookFilter") {
     const inc = checkedBooks("includeBooks");
@@ -939,12 +898,7 @@ function targets() {
       const hasInc = !inc.length || inc.some(b => item.refs.some(r => r.startsWith(b + " #")));
       const hasExc = exc.some(b => item.refs.some(r => r.startsWith(b + " #")));
       return hasInc && !hasExc;
-    })).filter(item => matchStatus(item.key, $("filterStatus").value));
-  }
-  if (mode === "bookWeak") {
-    const book = $("weakBook").value;
-    const list = bookEntriesFlat.filter(item => (!book || item.book === book) && matchStatus(item.key, $("weakLevel").value));
-    return uniqueWords(list);
+    })).filter(item => matchAny(item.key, "filterStatus"));
   }
   return [];
 }
@@ -952,7 +906,6 @@ function targets() {
 function currentBookOrder() {
   if (mode === "bookRange") return bookRangeOrder;
   if (mode === "bookFilter") return bookFilterOrder;
-  if (mode === "bookWeak") return bookWeakOrder;
   return "round";
 }
 
@@ -964,14 +917,12 @@ function renderTarget() {
   } else if (mode === "bookRange") {
     const book = $("rangeBook").value;
     const s = $("rangeStart").value || "先頭", e = $("rangeEnd").value || "末尾";
-    $("target").textContent = bookIndex ? `${book} #${s}〜#${e}（${t.length}件・${bookRangeOrder === "random" ? "ランダム" : "周回"}）` : "単語帳データを読み込み中...";
+    $("target").textContent = bookIndex ? `${book || "すべての単語帳"} #${s}〜#${e}（${t.length}件・${bookRangeOrder === "random" ? "ランダム" : "周回"}）` : "単語帳データを読み込み中...";
   } else if (mode === "bookFilter") {
     const inc = checkedBooks("includeBooks"), exc = checkedBooks("excludeBooks");
     if (!inc.length && !exc.length) $("target").textContent = "含める または 除外する単語帳をチェックしてください";
     else if (!bookIndex) $("target").textContent = "単語帳データを読み込み中...";
     else $("target").textContent = `条件一致 ${t.length}件（${bookFilterOrder === "random" ? "ランダム" : "周回"}）`;
-  } else if (mode === "bookWeak") {
-    $("target").textContent = bookIndex ? `単語帳の苦手 ${t.length}件（${bookWeakOrder === "random" ? "ランダム" : "周回"}）` : "単語帳データを読み込み中...";
   } else {
     $("target").textContent = `${t.length}語を、全部「分かった」になるまで繰り返します`;
   }
@@ -988,10 +939,18 @@ all("#mode button").forEach(b => b.onclick = () => {
   $("range").hidden = mode !== "range";
   $("bookRangeBox").hidden = mode !== "bookRange";
   $("bookFilterBox").hidden = mode !== "bookFilter";
-  $("bookWeakBox").hidden = mode !== "bookWeak";
+  $("weakRateBox").hidden = !["weak", "bookRange", "bookFilter"].includes(mode);
   if (isBookMode(mode)) loadBookIndex();
   renderTarget();
 });
+$("weakRate").value = weakRate;
+$("weakRate").oninput = () => {
+  const v = Number($("weakRate").value);
+  if (v < 1 || v > 100) return;
+  weakRate = v;
+  try { localStorage.setItem("tangocho-weak-rate", v); } catch (e) {}
+  renderList(); renderTarget();
+};
 const bindOrderSeg = (selector, setter) => all(selector).forEach(b => b.onclick = () => {
   setter(b.dataset.v);
   all(selector).forEach(x => x.setAttribute("aria-pressed", x === b));
@@ -999,8 +958,7 @@ const bindOrderSeg = (selector, setter) => all(selector).forEach(b => b.onclick 
 });
 bindOrderSeg("#bookRangeOrder button", v => bookRangeOrder = v);
 bindOrderSeg("#bookFilterOrder button", v => bookFilterOrder = v);
-bindOrderSeg("#bookWeakOrder button", v => bookWeakOrder = v);
-$("rangeStatus").onchange = $("filterStatus").onchange = $("weakBook").onchange = $("weakLevel").onchange =
+$("rangeStatus").onchange = $("filterStatus").onchange =
 $("from").onchange = $("to").onchange = $("rangeBook").onchange = $("rangeStart").oninput = $("rangeEnd").oninput = renderTarget;
 
 function getItemKey(item, bookMode) { return bookMode ? item.key : item.id; }
@@ -1111,6 +1069,11 @@ bookWeakCol.onSnapshot(s => {
   const nextMap = {};
   s.forEach(d => {
     const data = d.data() || {};
+    if (d.id === "_csvTotal") {
+      csvTotal = Number(data.csvTotal) || 0;
+      try { localStorage.setItem("tangocho-csv-total", csvTotal); } catch (e) {}
+      renderCardCounter();
+    }
     if (data.key) {
       nextMap[data.key] = {
         ok: Number(data.ok) || 0,
