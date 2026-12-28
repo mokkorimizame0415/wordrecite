@@ -68,11 +68,8 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 .two button{flex:1;min-height:60px}
 .book-range-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 @media(max-width:520px){.book-range-grid{grid-template-columns:1fr}}
-#mode{flex-direction:column;align-items:stretch}
-header #mode.seg{width:100%}
-#mode button{display:flex;align-items:center;gap:10px;text-align:left}
-#mode button::before{content:"";width:18px;height:18px;border:1.5px solid var(--sub);border-radius:5px;flex:none;font-size:13px;line-height:18px;text-align:center}
-#mode button[aria-pressed=true]::before{content:"✓";background:var(--dark);border-color:var(--dark);color:#fff}
+.refs-box.group>*+*{border-top:0}
+.refs-box.group>.refs-box-title~.refs-box-title{border-top:1px solid var(--line);padding-top:12px;margin-top:4px}
 </style>
 </head>
 <body>
@@ -729,17 +726,26 @@ async function fetchGoogleJa(q, signal) {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ja&dt=t&dt=bd&q=${encodeURIComponent(q)}`;
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error("google");
-  const data = await res.json();
-  const out = [];
-  if (Array.isArray(data?.[1])) {
-    for (const grp of data[1]) {
-      if (Array.isArray(grp?.[1])) out.push(...grp[1].map(s => String(s || "").trim()).filter(isGoodJaCandidate).slice(0, 4));
-    }
-  }
-  if (!out.length && Array.isArray(data?.[0])) {
-    out.push(...splitMeanings(data[0].map(x => x?.[0] || "").join("")).slice(0, 2));
-  }
-  return [...new Set(out)].slice(0, 6);
+  return pickGoogleJa(await res.json());
+}
+// 代表訳を先頭にし、品詞ごとに使用頻度の高い順で交互に並べる
+function pickGoogleJa(data) {
+  const main = splitMeanings((data?.[0] || []).map(x => x?.[0] || "").join("")).slice(0, 1);
+  const groups = (data?.[1] || []).map(grp => {
+    const scored = Array.isArray(grp?.[2])
+      ? grp[2].map(x => [String(x?.[0] || "").trim(), Number(x?.[3]) || 0])
+      : (grp?.[1] || []).map(w => [String(w || "").trim(), 0]);
+    return scored.filter(([w]) => isGoodJaCandidate(w))
+      .sort((x, y) => y[1] - x[1])
+      .filter(([, score], i) => i < 2 || score >= 0.005)
+      .slice(0, 4).map(([w]) => w);
+  });
+  const out = [...main];
+  for (let i = 0; i < 4; i++) for (const g of groups) if (g[i]) out.push(g[i]);
+  const list = [...new Set(out)];
+  // カタカナ読みだけの候補は、ほかに訳があれば除く
+  const real = list.filter(w => !/^[ァ-ヶー]+$/.test(w));
+  return (real.length ? real : list).slice(0, 8);
 }
 async function fetchMyMemoryJa(q, signal) {
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=en|ja`;
@@ -781,14 +787,14 @@ async function lookupWord(rawEn, { force = false } = {}) {
     renderCandidates([...new Set([...prefList, ...memCache.get(q)])], topBookMean ? `${topBookMean.book}の意味を優先表示` : "候補をチェック（キャッシュ）", !!topBookMean);
     return;
   }
-  if (!force && Array.isArray(diskCache[q]) && diskCache[q].length) {
-    memCache.set(q, diskCache[q]);
-    renderCandidates([...new Set([...prefList, ...diskCache[q]])], topBookMean ? `${topBookMean.book}の意味を優先表示` : "候補をチェック（キャッシュ）", !!topBookMean);
+  if (!force && Array.isArray(diskCache["v2:" + q]) && diskCache["v2:" + q].length) {
+    memCache.set(q, diskCache["v2:" + q]);
+    renderCandidates([...new Set([...prefList, ...diskCache["v2:" + q]])], topBookMean ? `${topBookMean.book}の意味を優先表示` : "候補をチェック（キャッシュ）", !!topBookMean);
     return;
   }
   const seq = ++lookupSeq;
   const ac = new AbortController();
-  const timeout = setTimeout(() => ac.abort(), 3000);
+  const timeout = setTimeout(() => ac.abort(), 5000);
   $("candidatesBox").hidden = false;
   $("lookupStatus").textContent = topBookMean ? `${topBookMean.book}の意味を優先表示（追加検索中...）` : "検索中...";
   $("candidatesList").replaceChildren();
@@ -797,7 +803,7 @@ async function lookupWord(rawEn, { force = false } = {}) {
   if (!apiList.length && seq === lookupSeq) { try { apiList = await fetchMyMemoryJa(q, ac.signal); } catch (e) {} }
   clearTimeout(timeout);
   if (seq !== lookupSeq) return;
-  if (apiList.length) { memCache.set(q, apiList); diskCache[q] = apiList; saveDiskCache(); }
+  if (apiList.length) { memCache.set(q, apiList); diskCache["v2:" + q] = apiList; saveDiskCache(); }
   const merged = [...new Set([...prefList, ...apiList])];
   if (merged.length) {
     renderCandidates(merged, topBookMean ? `${topBookMean.book}の意味を優先表示（他${merged.length - prefList.length}件）` : `${merged.length}件の候補（覚えたい意味をチェック）`, !!topBookMean);
