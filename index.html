@@ -119,6 +119,7 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
     </div>
     <input id="ja" placeholder="日本語訳（単語帳にあれば優先表示・手修正可）" autocomplete="off" enterkeyhint="done">
   </div>
+  <div class="refs-box" id="hideBox" hidden style="border-radius:18px;margin-bottom:16px"><div class="refs-box-title">知っている意味をタップすると、暗記で隠します</div><div class="candidates-list" id="hideList"></div></div>
   <button class="primary" id="save">保存</button>
   <p class="note" id="msg" aria-live="polite">Enterキーだけで続けて登録できます。</p>
 </section>
@@ -180,6 +181,7 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
     <div class="group" id="weakRateBox" hidden><div class="row">苦手の基準：正答率<input type="number" id="weakRate" min="1" max="100" inputmode="numeric" style="width:80px;flex:none">%未満</div></div>
 
     <p class="note" id="target"></p>
+    <button class="primary" id="resume" hidden></button>
     <button class="primary" id="start">始める</button>
   </div>
   <div id="play" hidden>
@@ -254,24 +256,25 @@ function loadCounter() {
 }
 let csvTotal = 0; // 引き継いだ出題回数（Firebaseから読み込む）
 try { csvTotal = Number(localStorage.getItem("tangocho-csv-total")) || 0; } catch (e) {}
-let cardCounter = loadCounter();
+let cloudCounter = {};
+try { cloudCounter = JSON.parse(localStorage.getItem("tangocho-cloud-counter") || "{}"); } catch (e) {}
 function renderCardCounter() {
-  const todayStr = day(Date.now());
-  if (cardCounter.todayDate !== todayStr) {
-    cardCounter = { total: cardCounter.total, todayDate: todayStr, today: 0 };
-  }
-  $("cardCounter").textContent = `今日 ${cardCounter.today}回 / 累計 ${cardCounter.total + csvTotal}回`;
+  $("cardCounter").textContent = `今日 ${cloudCounter["d_" + day(Date.now())] || 0}回 / 累計 ${(cloudCounter.total || 0) + csvTotal}回`;
 }
-function bumpCardCounter() {
-  const todayStr = day(Date.now());
-  if (cardCounter.todayDate !== todayStr) {
-    cardCounter = { total: cardCounter.total, todayDate: todayStr, today: 0 };
-  }
-  cardCounter.total += 1;
-  cardCounter.today += 1;
-  try { localStorage.setItem(COUNTER_KEY, JSON.stringify(cardCounter)); } catch (e) {}
-  renderCardCounter();
+function addCount(total, today) {
+  const inc = firebase.firestore.FieldValue.increment;
+  bookWeakCol.doc("_counter").set({ total: inc(total), ["d_" + day(Date.now())]: inc(today) }, { merge: true }).catch(() => {});
 }
+// この端末だけに記録していた回数を、一度だけ合算する
+function migrateCounter() {
+  try {
+    if (localStorage.getItem("tangocho-counter-migrated")) return;
+    const old = loadCounter();
+    localStorage.setItem("tangocho-counter-migrated", "1");
+    if (old.total) addCount(old.total, old.today);
+  } catch (e) {}
+}
+function bumpCardCounter() { if (bookWeakCol) addCount(1, 1); }
 renderCardCounter();
 
 // ===== 単語帳モード専用の苦手管理（Firestoreで端末間同期・登録単語とは別管理） =====
@@ -758,6 +761,7 @@ async function fetchMyMemoryJa(q, signal) {
 }
 function syncJaFromChecks() {
   $("ja").value = [...$("candidatesList").querySelectorAll("input:checked")].map(i => i.value).join("、");
+  renderHide();
 }
 function renderCandidates(list, statusText, autoSelectFirst = false) {
   const box = $("candidatesBox"), wrap = $("candidatesList");
@@ -783,6 +787,7 @@ async function lookupWord(rawEn, { force = false } = {}) {
   const topBookMean = bookMeanings[0] || null;
   const prefList = [...new Set(bookMeanings.map(e => e.meaning.trim()))];
   if (topBookMean && !$("ja").value.trim()) $("ja").value = topBookMean.meaning.trim();
+  renderHide();
   if (!force && memCache.has(q)) {
     renderCandidates([...new Set([...prefList, ...memCache.get(q)])], topBookMean ? `${topBookMean.book}の意味を優先表示` : "候補をチェック（キャッシュ）", !!topBookMean);
     return;
@@ -818,30 +823,67 @@ $("en").addEventListener("input", () => {
   lookupTimer = setTimeout(() => lookupWord(v), 250);
 });
 $("lookupBtn").onclick = () => { clearTimeout(lookupTimer); lookupWord($("en").value, { force: true }); };
-$("clearChecks").onclick = () => { $("candidatesList").querySelectorAll("input").forEach(cb => cb.checked = false); $("ja").value = ""; $("ja").focus(); };
+$("clearChecks").onclick = () => { $("candidatesList").querySelectorAll("input").forEach(cb => cb.checked = false); $("ja").value = ""; renderHide(); $("ja").focus(); };
 
 const fail = e => $("msg").textContent = "保存できませんでした: " + e.code;
 const pending = new Map();
-function addWord(en, ja) {
+function addWord(en, ja, hide) {
   en = en.trim(); ja = ja.trim();
   if (!en || !ja) return false;
   const k = en.toLowerCase(), refs = findBookRefs(en), old = words.find(w => w.en.toLowerCase() === k);
   const id = old ? old.id : pending.get(k);
-  if (id) col.doc(id).set({ en, ja, refs }, { merge: true }).catch(fail);
-  else { const ref = col.doc(); pending.set(k, ref.id); ref.set({ en, ja, refs, createdAt: Date.now(), ok: 0, ng: 0, last: null }).catch(fail); }
+  if (id) col.doc(id).set({ en, ja, refs, hide }, { merge: true }).catch(fail);
+  else { const ref = col.doc(); pending.set(k, ref.id); ref.set({ en, ja, refs, hide, createdAt: Date.now(), ok: 0, ng: 0, last: null }).catch(fail); }
   return true;
 }
 function saveOne() {
   clearTimeout(lookupTimer); lookupSeq++;
   const en = $("en").value.trim(), dup = words.some(w => w.en.toLowerCase() === en.toLowerCase());
-  if (!addWord(en, $("ja").value)) { $("msg").textContent = "英単語と日本語訳の両方を入力してください。"; return; }
+  renderHide();
+  if (!addWord(en, $("ja").value, [...hideSet])) { $("msg").textContent = "英単語と日本語訳の両方を入力してください。"; return; }
   const refs = findBookRefs(en);
   $("msg").textContent = (dup ? `「${en}」の訳を更新しました。` : `「${en}」を保存しました。`) + (refs.length ? `（${refs.join(" / ")}）` : "");
-  $("en").value = $("ja").value = ""; $("candidatesBox").hidden = true; $("addRefsBox").hidden = true; $("candidatesList").replaceChildren(); $("en").focus();
+  $("en").value = $("ja").value = ""; $("candidatesBox").hidden = true; $("addRefsBox").hidden = true; $("candidatesList").replaceChildren(); renderHide(); hideFor = ""; $("en").focus();
 }
 $("save").onclick = saveOne;
+$("ja").addEventListener("input", renderHide);
 $("en").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); clearTimeout(lookupTimer); lookupWord($("en").value); $("ja").focus(); } };
 $("ja").onkeydown = e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) saveOne(); };
+
+const splitParts = t => String(t || "").split(/(?:[、,，;；／]|(?=[①-⑳]))(?![^（(]*[）)])/).map(x => x.trim()).filter(Boolean);
+const findWord = en => words.find(w => w.en.toLowerCase() === String(en).trim().toLowerCase());
+let hideSet = new Set(), hideFor = "";
+function renderHide() {
+  const en = $("en").value.trim().toLowerCase();
+  if (en !== hideFor) { hideFor = en; hideSet = new Set(findWord(en)?.hide || []); }
+  const parts = en ? splitParts(getDisplayJa({ en, ja: $("ja").value })) : [];
+  $("hideBox").hidden = parts.length < 2;
+  $("hideList").replaceChildren(...parts.map(p => {
+    const b = el("button", (hideSet.has(p) ? "隠す：" : "") + p);
+    b.type = "button"; b.className = "cand";
+    if (hideSet.has(p)) b.style.cssText = "background:var(--dark);color:#fff";
+    b.onclick = () => { hideSet.has(p) ? hideSet.delete(p) : hideSet.add(p); renderHide(); };
+    return b;
+  }));
+}
+// 答えの意味を表示。登録済みの単語はタップで「隠す」を切り替えられる
+function renderBack(en, text) {
+  const w = findWord(en), hidden = new Set(w?.hide || []);
+  const parts = splitParts(text);
+  if (!w || parts.length < 2) { $("back").textContent = text; return; }
+  $("back").replaceChildren(...parts.flatMap((p, i) => {
+    const sp = el("span", hidden.has(p) ? "＊＊＊" : p);
+    if (hidden.has(p)) sp.style.opacity = ".4";
+    sp.onclick = e => {
+      e.stopPropagation();
+      hidden.has(p) ? hidden.delete(p) : hidden.add(p);
+      w.hide = [...hidden];
+      col.doc(w.id).update({ hide: w.hide }).catch(fail);
+      renderBack(en, text);
+    };
+    return i ? [document.createTextNode("、"), sp] : [sp];
+  }));
+}
 
 const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text || ""; return e; };
 const isWeak = w => w.ng > 0 && w.ok / (w.ok + w.ng) * 100 < weakRate;
@@ -937,6 +979,7 @@ function renderTarget() {
     $("target").textContent += ` 未出題 ${fresh}語・苦手 ${weak}語`;
   }
   $("start").disabled = !t.length;
+  renderResume();
 }
 
 all("#mode button").forEach(b => b.onclick = () => {
@@ -966,6 +1009,28 @@ bindOrderSeg("#bookRangeOrder button", v => bookRangeOrder = v);
 bindOrderSeg("#bookFilterOrder button", v => bookFilterOrder = v);
 $("rangeStatus").onchange = $("filterStatus").onchange =
 $("from").onchange = $("to").onchange = $("rangeBook").onchange = $("rangeStart").oninput = $("rangeEnd").oninput = renderTarget;
+
+let sessions = {};
+function renderResume() {
+  const v = sessions[mode];
+  $("resume").hidden = !v;
+  if (v) $("resume").textContent = `中断した周回を再開（${v.round}周目・残り${v.queue.length + v.missed.length}語）`;
+}
+function saveSession(s) {
+  const v = { queue: [s.key, ...s.queue], missed: s.missed, round: s.round, total: s.total, done: s.done };
+  sessions[s.mode] = v;
+  bookWeakCol.doc("_session_" + s.mode).set(v).catch(() => {});
+}
+$("resume").onclick = async () => {
+  const m = mode, bookMode = isBookMode(m);
+  if (bookMode) await loadBookIndex();
+  const v = sessions[m];
+  if (!v || m !== mode || !(bookMode ? bookEntriesFlat : words).length) return;
+  session = { mode: m, bookMode, isRandomEndless: false, poolKeys: [], queue: [...v.queue], missed: [...v.missed],
+    round: v.round, total: v.total, done: v.done, key: null };
+  $("setup").hidden = true; $("play").hidden = false;
+  next();
+};
 
 function getItemKey(item, bookMode) { return bookMode ? item.key : item.id; }
 function findItemByKey(k, bookMode) { return bookMode ? bookEntriesFlat.find(x => x.key === k) : words.find(x => x.id === k); }
@@ -1014,15 +1079,20 @@ function next() {
   }
   s.key = getItemKey(item, s.bookMode);
   $("front").textContent = item.en;
-  $("back").textContent = s.bookMode ? item.ja : getDisplayJa(item);
+  renderBack(item.en, s.bookMode ? item.ja : getDisplayJa(item));
   const refs = s.bookMode ? item.refs : getRefsForWord(item);
   renderRefsInto($("cardRefs"), refs);
   renderDerivsInto($("cardDerivs"), findDerivatives(item.en));
   $("cardRefs").hidden = true; $("cardDerivs").hidden = true;
   $("back").hidden = true; $("judge").hidden = true; $("hint").hidden = false; $("card").hidden = false;
   $("progress").textContent = s.isRandomEndless ? `${s.done + 1}枚目` : `${s.round}周目・残り${s.queue.length + s.missed.length + 1}語 / ${s.total}語`;
+  if (!s.isRandomEndless) saveSession(s);
 }
 function finish() {
+  if (!session.isRandomEndless) {
+    delete sessions[session.mode];
+    bookWeakCol.doc("_session_" + session.mode).delete().catch(() => {});
+  }
   $("card").hidden = false; $("judge").hidden = true; $("hint").hidden = true; $("back").hidden = false;
   $("cardRefs").hidden = true; $("cardDerivs").hidden = true;
   $("front").textContent = "完了"; $("back").textContent = `${session.total}語をすべて覚えました`;
@@ -1073,6 +1143,7 @@ col.orderBy("createdAt", "desc").onSnapshot(s => {
 
 bookWeakCol.onSnapshot(s => {
   const nextMap = {};
+  sessions = {};
   s.forEach(d => {
     const data = d.data() || {};
     if (d.id === "_csvTotal") {
@@ -1080,6 +1151,12 @@ bookWeakCol.onSnapshot(s => {
       try { localStorage.setItem("tangocho-csv-total", csvTotal); } catch (e) {}
       renderCardCounter();
     }
+    if (d.id === "_counter") {
+      cloudCounter = data;
+      try { localStorage.setItem("tangocho-cloud-counter", JSON.stringify(data)); } catch (e) {}
+      renderCardCounter();
+    }
+    if (d.id.startsWith("_session_")) sessions[d.id.slice(9)] = data;
     if (data.key) {
       nextMap[data.key] = {
         ok: Number(data.ok) || 0,
@@ -1091,7 +1168,9 @@ bookWeakCol.onSnapshot(s => {
   bookWeakMap = nextMap;
   saveBookWeak();
   if (isBookMode(mode) && !session) renderTarget();
+  renderResume();
 }, () => {});
+migrateCounter();
 </script>
 </body>
 </html>
