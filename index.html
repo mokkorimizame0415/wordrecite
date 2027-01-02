@@ -70,6 +70,8 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
 @media(max-width:520px){.book-range-grid{grid-template-columns:1fr}}
 .refs-box.group>*+*{border-top:0}
 .refs-box.group>.refs-box-title~.refs-box-title{border-top:1px solid var(--line);padding-top:12px;margin-top:4px}
+#resume{margin-bottom:14px;background:transparent;color:inherit;border-color:var(--dark)}
+#resume[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -119,7 +121,7 @@ input,select{width:100%;font:inherit;color:inherit;background:#fff;border:0;padd
     </div>
     <input id="ja" placeholder="日本語訳（単語帳にあれば優先表示・手修正可）" autocomplete="off" enterkeyhint="done">
   </div>
-  <div class="refs-box" id="hideBox" hidden style="border-radius:18px;margin-bottom:16px"><div class="refs-box-title">知っている意味をタップすると、暗記で隠します</div><div class="candidates-list" id="hideList"></div></div>
+  <div class="refs-box" id="hideBox" hidden style="border-radius:18px;margin-bottom:16px"><div class="refs-box-title">覚えたい意味を選ぶと、暗記ではそこだけ隠します（選ばなければ通常の出題）</div><div class="candidates-list" id="hideList"></div></div>
   <button class="primary" id="save">保存</button>
   <p class="note" id="msg" aria-live="polite">Enterキーだけで続けて登録できます。</p>
 </section>
@@ -234,6 +236,7 @@ if (firebaseConfig.apiKey === "YOUR_API_KEY") {
 firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
 let words = [], session = null, mode = "endless";
 let bookRangeOrder = "round", bookFilterOrder = "round", bookWeakOrder = "round";
@@ -261,9 +264,13 @@ try { cloudCounter = JSON.parse(localStorage.getItem("tangocho-cloud-counter") |
 function renderCardCounter() {
   $("cardCounter").textContent = `今日 ${cloudCounter["d_" + day(Date.now())] || 0}回 / 累計 ${(cloudCounter.total || 0) + csvTotal}回`;
 }
+const stamp = () => firebase.firestore.FieldValue.serverTimestamp();
 function addCount(total, today) {
-  const inc = firebase.firestore.FieldValue.increment;
-  bookWeakCol.doc("_counter").set({ total: inc(total), ["d_" + day(Date.now())]: inc(today) }, { merge: true }).catch(() => {});
+  const inc = firebase.firestore.FieldValue.increment, d = "d_" + day(Date.now());
+  cloudCounter = { ...cloudCounter, total: (cloudCounter.total || 0) + total, [d]: (cloudCounter[d] || 0) + today };
+  try { localStorage.setItem("tangocho-cloud-counter", JSON.stringify(cloudCounter)); } catch (e) {}
+  renderCardCounter();
+  bookWeakCol.doc("_counter").set({ total: inc(total), ["d_" + day(Date.now())]: inc(today), at: stamp() }, { merge: true }).catch(() => {});
 }
 // この端末だけに記録していた回数を、一度だけ合算する
 function migrateCounter() {
@@ -273,6 +280,11 @@ function migrateCounter() {
     localStorage.setItem("tangocho-counter-migrated", "1");
     if (old.total) addCount(old.total, old.today);
   } catch (e) {}
+}
+let sessions = {};
+try { sessions = JSON.parse(localStorage.getItem("tangocho-sessions") || "{}"); } catch (e) {}
+function storeSessions() {
+  try { localStorage.setItem("tangocho-sessions", JSON.stringify(sessions)); } catch (e) {}
 }
 function bumpCardCounter() { if (bookWeakCol) addCount(1, 1); }
 renderCardCounter();
@@ -309,7 +321,8 @@ function recordBookJudge(wordKey, knew) {
       ok: firebase.firestore.FieldValue.increment(knew ? 1 : 0),
       ng: firebase.firestore.FieldValue.increment(knew ? 0 : 1),
       last: knew,
-      lastAt: Date.now()
+      lastAt: Date.now(),
+      at: stamp()
     }, { merge: true }).catch(() => {});
   }
 }
@@ -832,8 +845,8 @@ function addWord(en, ja, hide) {
   if (!en || !ja) return false;
   const k = en.toLowerCase(), refs = findBookRefs(en), old = words.find(w => w.en.toLowerCase() === k);
   const id = old ? old.id : pending.get(k);
-  if (id) col.doc(id).set({ en, ja, refs, hide }, { merge: true }).catch(fail);
-  else { const ref = col.doc(); pending.set(k, ref.id); ref.set({ en, ja, refs, hide, createdAt: Date.now(), ok: 0, ng: 0, last: null }).catch(fail); }
+  if (id) col.doc(id).set({ en, ja, refs, ask: hide }, { merge: true }).catch(fail);
+  else { const ref = col.doc(); pending.set(k, ref.id); ref.set({ en, ja, refs, ask: hide, createdAt: Date.now(), ok: 0, ng: 0, last: null }).catch(fail); }
   return true;
 }
 function saveOne() {
@@ -855,7 +868,7 @@ const findWord = en => words.find(w => w.en.toLowerCase() === String(en).trim().
 let hideSet = new Set(), hideFor = "";
 function renderHide() {
   const en = $("en").value.trim().toLowerCase();
-  if (en !== hideFor) { hideFor = en; hideSet = new Set(findWord(en)?.hide || []); }
+  if (en !== hideFor) { hideFor = en; hideSet = new Set(findWord(en)?.ask || []); }
   const parts = en ? splitParts(getDisplayJa({ en, ja: $("ja").value })) : [];
   $("hideBox").hidden = parts.length < 2;
   $("hideList").replaceChildren(...parts.map(p => {
@@ -866,23 +879,27 @@ function renderHide() {
     return b;
   }));
 }
-// 答えの意味を表示。登録済みの単語はタップで「隠す」を切り替えられる
-function renderBack(en, text) {
-  const w = findWord(en), hidden = new Set(w?.hide || []);
-  const parts = splitParts(text);
-  if (!w || parts.length < 2) { $("back").textContent = text; return; }
+// 意味を表示する。masked=出題中（選んだ意味だけ隠す）
+function renderBack(en, text, masked) {
+  const w = findWord(en), parts = splitParts(text);
+  const ask = new Set(w?.ask || []);
+  if (!w || parts.length < 2) { $("back").textContent = text; return false; }
   $("back").replaceChildren(...parts.flatMap((p, i) => {
-    const sp = el("span", hidden.has(p) ? "＊＊＊" : p);
-    if (hidden.has(p)) sp.style.opacity = ".4";
-    sp.onclick = e => {
-      e.stopPropagation();
-      hidden.has(p) ? hidden.delete(p) : hidden.add(p);
-      w.hide = [...hidden];
-      col.doc(w.id).update({ hide: w.hide }).catch(fail);
-      renderBack(en, text);
-    };
+    const target = ask.has(p);
+    const sp = el("span", masked && target ? "＊＊＊" : p);
+    if (!masked) {
+      if (target) sp.style.cssText = "font-weight:700;text-decoration:underline";
+      sp.onclick = e => {
+        e.stopPropagation();
+        target ? ask.delete(p) : ask.add(p);
+        w.ask = [...ask];
+        col.doc(w.id).update({ ask: w.ask }).catch(fail);
+        renderBack(en, text, false);
+      };
+    }
     return i ? [document.createTextNode("、"), sp] : [sp];
   }));
+  return parts.some(p => ask.has(p));
 }
 
 const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text || ""; return e; };
@@ -1010,7 +1027,6 @@ bindOrderSeg("#bookFilterOrder button", v => bookFilterOrder = v);
 $("rangeStatus").onchange = $("filterStatus").onchange =
 $("from").onchange = $("to").onchange = $("rangeBook").onchange = $("rangeStart").oninput = $("rangeEnd").oninput = renderTarget;
 
-let sessions = {};
 function renderResume() {
   const v = sessions[mode];
   $("resume").hidden = !v;
@@ -1019,7 +1035,8 @@ function renderResume() {
 function saveSession(s) {
   const v = { queue: [s.key, ...s.queue], missed: s.missed, round: s.round, total: s.total, done: s.done };
   sessions[s.mode] = v;
-  bookWeakCol.doc("_session_" + s.mode).set(v).catch(() => {});
+  storeSessions();
+  bookWeakCol.doc("_session_" + s.mode).set({ ...v, at: stamp() }).catch(() => {});
 }
 $("resume").onclick = async () => {
   const m = mode, bookMode = isBookMode(m);
@@ -1079,19 +1096,21 @@ function next() {
   }
   s.key = getItemKey(item, s.bookMode);
   $("front").textContent = item.en;
-  renderBack(item.en, s.bookMode ? item.ja : getDisplayJa(item));
+  s.en = item.en; s.text = s.bookMode ? item.ja : getDisplayJa(item);
+  const partial = renderBack(s.en, s.text, true);
   const refs = s.bookMode ? item.refs : getRefsForWord(item);
   renderRefsInto($("cardRefs"), refs);
   renderDerivsInto($("cardDerivs"), findDerivatives(item.en));
   $("cardRefs").hidden = true; $("cardDerivs").hidden = true;
-  $("back").hidden = true; $("judge").hidden = true; $("hint").hidden = false; $("card").hidden = false;
+  $("back").hidden = !partial; $("judge").hidden = true; $("hint").hidden = false; $("card").hidden = false;
   $("progress").textContent = s.isRandomEndless ? `${s.done + 1}枚目` : `${s.round}周目・残り${s.queue.length + s.missed.length + 1}語 / ${s.total}語`;
   if (!s.isRandomEndless) saveSession(s);
 }
 function finish() {
   if (!session.isRandomEndless) {
     delete sessions[session.mode];
-    bookWeakCol.doc("_session_" + session.mode).delete().catch(() => {});
+    storeSessions();
+    bookWeakCol.doc("_session_" + session.mode).set({ ended: true, at: stamp() }).catch(() => {});
   }
   $("card").hidden = false; $("judge").hidden = true; $("hint").hidden = true; $("back").hidden = false;
   $("cardRefs").hidden = true; $("cardDerivs").hidden = true;
@@ -1100,6 +1119,7 @@ function finish() {
 }
 $("card").onclick = () => {
   if (!session || !session.key) return;
+  renderBack(session.en, session.text, false);
   $("back").hidden = false;
   $("cardRefs").hidden = !$("cardRefs").children.length;
   $("cardDerivs").hidden = !$("cardDerivs").children.length;
@@ -1141,35 +1161,56 @@ col.orderBy("createdAt", "desc").onSnapshot(s => {
   pending.clear(); renderList(); renderTarget();
 }, e => $("target").textContent = "読み込めませんでした: " + e.code);
 
-bookWeakCol.onSnapshot(s => {
-  const nextMap = {};
-  sessions = {};
-  s.forEach(d => {
+// 成績は初回と週1回だけ全件読み、ふだんは前回から変わった分だけ読む
+const SYNC_KEY = "tangocho-sync";
+let sync = {};
+try { sync = JSON.parse(localStorage.getItem(SYNC_KEY) || "{}"); } catch (e) {}
+function applyDocs(docs) {
+  let newest = sync.at || 0;
+  docs.forEach(d => {
+    if (d.metadata.hasPendingWrites) return;
     const data = d.data() || {};
-    if (d.id === "_csvTotal") {
+    if (data.at) newest = Math.max(newest, data.at.toMillis());
+    if (d.id === "_counter") {
+      const { at, ...c } = data;
+      cloudCounter = c;
+      try { localStorage.setItem("tangocho-cloud-counter", JSON.stringify(c)); } catch (e) {}
+    } else if (d.id === "_csvTotal") {
       csvTotal = Number(data.csvTotal) || 0;
       try { localStorage.setItem("tangocho-csv-total", csvTotal); } catch (e) {}
-      renderCardCounter();
-    }
-    if (d.id === "_counter") {
-      cloudCounter = data;
-      try { localStorage.setItem("tangocho-cloud-counter", JSON.stringify(data)); } catch (e) {}
-      renderCardCounter();
-    }
-    if (d.id.startsWith("_session_")) sessions[d.id.slice(9)] = data;
-    if (data.key) {
-      nextMap[data.key] = {
+    } else if (d.id.startsWith("_session_")) {
+      const { at, ...v } = data;
+      if (v.ended) delete sessions[d.id.slice(9)]; else sessions[d.id.slice(9)] = v;
+    } else if (data.key) {
+      bookWeakMap[data.key] = {
         ok: Number(data.ok) || 0,
         ng: Number(data.ng) || 0,
         last: typeof data.last === "boolean" ? data.last : null
       };
     }
   });
-  bookWeakMap = nextMap;
-  saveBookWeak();
+  sync.at = newest;
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); } catch (e) {}
+  saveBookWeak(); storeSessions(); renderCardCounter(); renderResume();
   if (isBookMode(mode) && !session) renderTarget();
-  renderResume();
-}, () => {});
+}
+async function startSync() {
+  const full = sync.owner !== bookDoc.id || !Object.keys(bookWeakMap).length || Date.now() - (sync.full || 0) > 7 * 864e5;
+  if (full) {
+    try {
+      const snap = await bookWeakCol.get({ source: "server" });
+      bookWeakMap = {}; sessions = {};
+      sync = { owner: bookDoc.id, full: Date.now(), at: Date.now() - 864e5 };
+      applyDocs(snap.docs);
+    } catch (e) {
+      addEventListener("online", startSync, { once: true });
+      return;
+    }
+  }
+  const since = firebase.firestore.Timestamp.fromMillis(sync.at - 60000);
+  bookWeakCol.where("at", ">", since).onSnapshot({ includeMetadataChanges: true }, s => applyDocs(s.docs), () => {});
+}
+startSync();
 migrateCounter();
 </script>
 </body>
