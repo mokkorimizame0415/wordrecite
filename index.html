@@ -236,7 +236,6 @@ if (firebaseConfig.apiKey === "YOUR_API_KEY") {
 firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
-db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
 let words = [], session = null, mode = "endless";
 let bookRangeOrder = "round", bookFilterOrder = "round", bookWeakOrder = "round";
